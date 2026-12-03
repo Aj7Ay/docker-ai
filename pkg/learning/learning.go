@@ -282,36 +282,64 @@ For more details, see the official docs: https://docs.docker.com/ai/model-runner
 	},
 }
 
-func HandleQuery(query string) (string, error) {
-	query = strings.ToLower(query)
-	var bestTopic *Topic
-	bestScore := 0
+// NotFound is shown when no lesson matches and no tutor is available.
+const NotFound = "I don't have a lesson on that topic yet. Try different words, or start Ollama to get answers from a local tutor model."
 
+// TutorPrompt is the system prompt for the local tutor model in learning mode.
+const TutorPrompt = `You are a patient Docker tutor for beginners, running inside a terminal.
+
+Rules:
+1. Explain in short, plain sentences. Use one everyday analogy when it helps.
+2. Show example commands in fenced code blocks, and explain each flag you use.
+3. Never claim that you ran a command. You only teach; the student runs commands.
+4. Warn clearly before any command that deletes data (rm, prune, down -v) or gives a container host access (--privileged, docker.sock mounts).
+5. Stay on Docker, containers, images, Compose, registries and related DevOps topics. For other topics, say you only teach Docker.
+6. If you are not sure, say so and point to https://docs.docker.com.
+7. Keep answers under 250 words unless the student asks for more detail.`
+
+// Lookup returns the built-in lesson that best matches the query.
+// Keywords match whole words only, so "ps" does not match "steps".
+func Lookup(query string) (string, bool) {
+	q := " " + normalize(query) + " "
+	var best *Topic
+	bestScore := 0
 	for i := range topics {
-		topic := &topics[i]
+		t := &topics[i]
 		score := 0
-		for _, keyword := range topic.Keywords {
-			if strings.Contains(query, keyword) {
+		for _, kw := range t.Keywords {
+			if strings.Contains(q, " "+normalize(kw)+" ") {
 				score++
 			}
 		}
-
-		if score > 0 {
-			if bestTopic == nil || score > bestScore {
-				bestScore = score
-				bestTopic = topic
-			} else if score == bestScore {
-				// If scores are equal, prefer the topic with fewer keywords (more specific)
-				if len(topic.Keywords) < len(bestTopic.Keywords) {
-					bestTopic = topic
-				}
-			}
+		if score == 0 {
+			continue
+		}
+		// On a tie, prefer the topic with fewer keywords (more specific).
+		if best == nil || score > bestScore || (score == bestScore && len(t.Keywords) < len(best.Keywords)) {
+			best, bestScore = t, score
 		}
 	}
-
-	if bestTopic != nil {
-		return bestTopic.Content, nil
+	if best == nil {
+		return "", false
 	}
+	return best.Content, true
+}
 
-	return "I'm sorry, I don't have information on that topic in my local learning database. Please try a different query or switch to AI mode.", nil
-} 
+// HandleQuery returns a lesson, or NotFound.
+func HandleQuery(query string) (string, error) {
+	if c, ok := Lookup(query); ok {
+		return c, nil
+	}
+	return NotFound, nil
+}
+
+func normalize(s string) string {
+	s = strings.ToLower(s)
+	s = strings.Map(func(r rune) rune {
+		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' {
+			return r
+		}
+		return ' '
+	}, s)
+	return strings.Join(strings.Fields(s), " ")
+}

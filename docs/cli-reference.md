@@ -1,43 +1,45 @@
 # Command-Line Reference
 
-`docker-ai` can be run in two modes: interactive (default) and single-command.
+## Modes
 
-## Interactive Mode
-
-To start the interactive shell, simply run the `docker-ai` command.
-
-```bash
-docker-ai
-```
-
-This will open a `docker-ai>` prompt where you can type your requests in natural language.
-
-```
-docker-ai> list all running containers
-...
-docker-ai> exit
-```
-
-You can use the `--llm-provider` and `--model` flags when starting the interactive shell to configure the session.
-
-### Special Commands
-
--   `exit` or `quit`: Exits the interactive shell.
--   `reset confirm`: If you previously selected "don't ask again" for cleanup command warnings, this command will reset that preference, and you will be prompted for confirmation again.
-
-## Single-Command Mode
-
-You can execute a single command and exit immediately by using the `-c` flag.
-
-```bash
-docker-ai -c "delete all unused docker images"
-```
+| Mode | Start | What it does |
+|---|---|---|
+| Interactive | `docker-ai` | A `docker-ai>` prompt. Each request becomes one Docker command. |
+| Single request | `docker-ai -c "list all containers"` | One request, then exit. The exit code is 0 on success. |
+| Learning | `docker-ai --learn` (or `DOCKER_AI_MODE=learn`) | Lessons and a local tutor. Never runs commands. |
+| Version | `docker-ai version` | Prints the version. |
 
 ## Flags
 
-| Flag             | Argument      | Description                                     | Default            |
-| ---------------- | ------------- | ----------------------------------------------- | ------------------ |
-| `-c`             | `"command"`   | Execute a single command and exit.              | `""`               |
-| `--llm-provider` | `provider`    | Specify the LLM provider to use.                | `groq`             |
-|                  | *Allowed:*    | `groq`, `gemini`, `openai`                      |                    |
-| `--model`        | `model_name`  | Specify the exact model name to use.            | `gemma-3n-e4b-it`  | 
+| Flag | Default | Description |
+|---|---|---|
+| `--llm-provider` | `auto` | `auto`, `ollama`, `groq`, `openai`, `gemini`. See [LLM Providers](llm-providers.md). |
+| `--model` | provider default | Model name. Required with `OPENAI_API_URL`. |
+| `-c` | | Run one request and exit. |
+| `--yes` | `false` | Run **destructive** commands without asking. Never skips **dangerous** commands. |
+| `--learn` | `false` | Learning mode. |
+
+## Special commands (interactive mode)
+
+- `exit` or `quit`: leave the shell.
+- `reset confirm`: ask again before destructive commands.
+
+## Safety
+
+`docker-ai` never passes model output to a shell. It parses the answer into a list of arguments and runs the `docker` binary directly.
+
+1. **Only plain `docker` commands run.** Pipes (`|`), `;`, `&&`, `||`, redirects, `$(...)`, backticks and variables are refused.
+2. **Each command gets a risk level:**
+
+| Level | Examples | What happens |
+|---|---|---|
+| Safe | `docker ps -a`, `docker logs --tail 20 web`, `docker run -d -p 8080:80 nginx` | Runs. |
+| Destructive | `docker rm`, `rmi`, `kill`, `stop`, `system prune`, `volume rm`, `compose down` | Asks `[y]es / [n]o / [d]on't ask again`. "Don't ask again" lasts until the session ends. In scripts (no terminal) it is refused unless you pass `--yes`. |
+| Dangerous | `--privileged`, `-v /:/host`, Docker socket mounts, `--pid=host`, `--network=host`, `--cap-add`, `--device`, `-H`/`--context` | You must type `yes`. In scripts it is always refused. No flag or setting skips this. |
+
+## Files
+
+| File | Content | Mode |
+|---|---|---|
+| `~/.docker-ai-config.json` | Last container name, confirmation preference | `0600` |
+| `~/.docker-ai-history` | Prompt history | `0600` |

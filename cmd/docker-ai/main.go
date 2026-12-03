@@ -3,289 +3,361 @@ package main
 import (
 	"bufio"
 	"bytes"
-	"docker-ai/pkg/config"
+	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
-	"regexp"
 	"strings"
 
+	"docker-ai/pkg/command"
+	"docker-ai/pkg/config"
 	"docker-ai/pkg/learning"
 	"docker-ai/pkg/llm"
+	"docker-ai/pkg/policy"
 
 	"github.com/peterh/liner"
+	"golang.org/x/term"
 )
 
+// version is set at build time with -ldflags "-X main.version=...".
+var version = "dev"
+
 func main() {
-	if os.Getenv("DOCKER_AI_MODE") == "learn" {
-		runLearningMode()
+	if len(os.Args) > 1 && (os.Args[1] == "version" || os.Args[1] == "--version") {
+		fmt.Println("docker-ai", version)
 		return
 	}
 
-	runAIMode()
+	provider := flag.String("llm-provider", "auto", "LLM provider: auto, groq, openai, gemini, ollama")
+	model := flag.String("model", "", "model name (default: the provider's default; required with OPENAI_API_URL)")
+	single := flag.String("c", "", "run one request and exit")
+	yes := flag.Bool("yes", false, "run destructive commands without asking (never skips dangerous ones)")
+	learn := flag.Bool("learn", os.Getenv("DOCKER_AI_MODE") == "learn", "learning mode: built-in lessons plus a local tutor model; never runs commands")
+	flag.Parse()
+
+	client := llm.NewClient()
+
+	if *learn {
+		runLearningMode(client, tutorEndpoint(client, *provider, *model, flagSet("llm-provider")))
+		return
+	}
+
+	ep, err := llm.Resolve(*provider, *model, os.Getenv)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Error:", err)
+		os.Exit(2)
+	}
+	cfg, err := config.LoadConfig()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Warning: could not load config:", err)
+	}
+	app := &App{cfg: &cfg, ep: ep, llm: client, assumeYes: *yes}
+	if *single != "" {
+		os.Exit(app.Handle(*single))
+	}
+	app.REPL()
 }
 
-func isCleanupCommand(command string) bool {
-	// Regex to detect potentially destructive docker commands
-	cleanupRegex := regexp.MustCompile(`docker\s+(system|container|image|volume|network)\s+prune|docker\s+rm|docker\s+rmi|docker\s+volume\s+rm|docker\s+network\s+rm`)
-	return cleanupRegex.MatchString(command)
+func flagSet(name string) bool {
+	set := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			set = true
+		}
+	})
+	return set
 }
 
-func runLearningMode() {
-	fmt.Println("Docker AI Learning Mode. Ask me questions about Docker!")
+// ---------- learning mode ----------
+
+// tutorEndpoint picks the model for learning mode. Unless the user chose a
+// provider, it uses local Ollama so that learning stays offline. It returns
+// nil when no model server answers; then only built-in lessons are used.
+func tutorEndpoint(client *llm.Client, provider, model string, providerChosen bool) *llm.Endpoint {
+	if !providerChosen {
+		provider = "ollama"
+	}
+	ep, err := llm.Resolve(provider, model, os.Getenv)
+	if err != nil {
+		fmt.Println("Tutor off:", err)
+		return nil
+	}
+	if err := client.Ping(context.Background(), ep); err != nil {
+		if ep.Provider == "ollama" {
+			fmt.Printf("Tutor off: Ollama is not running at %s.\n", strings.TrimSuffix(ep.URL, "/chat/completions"))
+			fmt.Printf("  To turn it on: install Ollama (https://ollama.com), run `ollama pull %s`, then start docker-ai again.\n", ep.Model)
+		} else {
+			fmt.Printf("Tutor off: %s did not answer: %v\n", ep.Provider, err)
+		}
+		return nil
+	}
+	return &ep
+}
+
+func runLearningMode(client *llm.Client, tutor *llm.Endpoint) {
+	fmt.Println("Docker AI Learning Mode. Ask me questions about Docker! Type 'exit' to leave.")
+	if tutor != nil {
+		fmt.Printf("Tutor: %s via %s answers questions that the built-in lessons do not cover.\n", tutor.Model, tutor.Provider)
+	}
 	line := liner.NewLiner()
 	defer line.Close()
-
 	line.SetCtrlCAborts(true)
 
 	for {
 		input, err := line.Prompt("learn-ai> ")
 		if err != nil {
-			if err == io.EOF {
-				break
+			if !errors.Is(err, io.EOF) && !errors.Is(err, liner.ErrPromptAborted) {
+				fmt.Printf("Error reading input: %v\n", err)
 			}
-			fmt.Printf("Error reading input: %v\n", err)
-			break
+			return
 		}
-
+		input = strings.TrimSpace(input)
 		if input == "exit" || input == "quit" {
-			break
+			return
 		}
-
 		if input == "" {
 			continue
 		}
+		line.AppendHistory(input)
 
-		response, err := learning.HandleQuery(input)
-		if err != nil {
-			fmt.Printf("Error: %v\n", err)
+		if lesson, ok := learning.Lookup(input); ok {
+			fmt.Println(lesson)
 			continue
 		}
-		fmt.Println(response)
+		if tutor == nil {
+			fmt.Println(learning.NotFound)
+			continue
+		}
+		fmt.Println("(asking the tutor…)")
+		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+		answer, err := client.Chat(ctx, *tutor, learning.TutorPrompt, input)
+		cancel()
+		if err != nil {
+			fmt.Println("Tutor error:", err)
+			continue
+		}
+		fmt.Println(answer)
 	}
 }
 
-func runAIMode() {
-	appConfig, err := config.LoadConfig()
-	if err != nil {
-		fmt.Printf("Warning: could not load config file: %v\n", err)
-	}
+// ---------- AI mode ----------
 
-	llmProvider := flag.String("llm-provider", "groq", "LLM provider to use (groq, gemini, openai)")
-	model := flag.String("model", "gemma-3n-e4b-it", "Model to use")
-	command := flag.String("c", "", "Execute a single command and exit")
-	flag.Parse()
-
-	if *command != "" {
-		runSingleCommand(&appConfig, *command, *llmProvider, *model)
-		return
-	}
-
-	runInteractiveMode(&appConfig, *llmProvider, *model)
+// App holds the state of one AI-mode session.
+type App struct {
+	cfg       *config.Config
+	ep        llm.Endpoint
+	llm       *llm.Client
+	assumeYes bool
 }
 
-func runInteractiveMode(appConfig *config.Config, llmProvider, model string) {
-	fmt.Println("Docker AI interactive shell. Type 'exit' or 'quit' to leave.")
+func (a *App) save() {
+	if err := config.SaveConfig(*a.cfg); err != nil {
+		fmt.Fprintln(os.Stderr, "Failed to save configuration:", err)
+	}
+}
+
+// REPL runs the interactive shell.
+func (a *App) REPL() {
+	fmt.Printf("Docker AI interactive shell (%s, %s). Type 'exit' or 'quit' to leave.\n", a.ep.Provider, a.ep.Model)
 
 	historyFile := filepath.Join(os.Getenv("HOME"), ".docker-ai-history")
-	line := liner.NewLiner()
-	defer line.Close()
-
-	line.SetCtrlCAborts(true)
-
-	if f, err := os.Open(historyFile); err == nil {
-		line.ReadHistory(f)
-		f.Close()
+	newLiner := func() *liner.State {
+		l := liner.NewLiner()
+		l.SetCtrlCAborts(true)
+		if f, err := os.Open(historyFile); err == nil {
+			_, _ = l.ReadHistory(f)
+			_ = f.Close()
+		}
+		return l
 	}
+	line := newLiner()
 
 	for {
 		input, err := line.Prompt("docker-ai> ")
 		if err != nil {
-			if err == io.EOF {
-				break
+			if !errors.Is(err, io.EOF) && !errors.Is(err, liner.ErrPromptAborted) {
+				fmt.Printf("Error reading input: %v\n", err)
 			}
-			fmt.Printf("Error reading input: %v\n", err)
 			break
 		}
-
+		input = strings.TrimSpace(input)
 		if input == "" {
 			continue
 		}
-
 		line.AppendHistory(input)
-
 		if input == "exit" || input == "quit" {
 			break
 		}
 
-		// Before running the command, close the liner to restore the terminal
-		line.Close()
+		// Give the terminal back to the docker command, then take it again.
+		writeHistory(line, historyFile)
+		_ = line.Close()
+		a.Handle(input)
+		stty := exec.Command("stty", "-raw", "echo")
+		stty.Stdin = os.Stdin
+		_ = stty.Run()
+		line = newLiner()
+	}
 
-		runSingleCommand(appConfig, input, llmProvider, model)
+	writeHistory(line, historyFile)
+	_ = line.Close()
 
-		// After a command that takes over stdin, the terminal can be left in a
-		// "raw" state. We use `stty` to force it back to a sane mode before
-		// re-initializing the liner.
-		sttyCmd := exec.Command("stty", "-raw", "echo")
-		sttyCmd.Stdin = os.Stdin
-		_ = sttyCmd.Run()
+	// "Don't ask again" lasts for one session only.
+	if a.cfg.SkipCleanupWarning {
+		a.cfg.SkipCleanupWarning = false
+		fmt.Println("Cleanup confirmation has been reset for the next session.")
+	}
+	a.save()
+}
 
-		// Re-initialize the liner to take back control of the terminal
-		line = liner.NewLiner()
-		line.SetCtrlCAborts(true)
-		if f, err := os.Open(historyFile); err == nil {
-			line.ReadHistory(f)
-			f.Close()
+func writeHistory(line *liner.State, path string) {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Failed to save history:", err)
+		return
+	}
+	defer f.Close()
+	_ = f.Chmod(0o600)
+	_, _ = line.WriteHistory(f)
+}
+
+// Handle turns one request into a docker command and runs it after the
+// risk checks. It returns a process exit code.
+func (a *App) Handle(input string) int {
+	if input == "reset confirm" {
+		a.cfg.SkipCleanupWarning = false
+		a.save()
+		fmt.Println("Cleanup confirmation has been reset. You will be prompted before cleanup commands are run.")
+		return 0
+	}
+
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer cancel()
+
+	answer, err := a.llm.Complete(ctx, a.ep, llm.SystemPrompt, a.buildPrompt(ctx, input))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Error:", err)
+		return 1
+	}
+
+	// Text that does not start with "docker " is a clarifying question or a
+	// hint (for example the Scout install line, which contains "| sh").
+	// Print it; never run it.
+	if !strings.HasPrefix(answer, "docker ") {
+		fmt.Println(answer)
+		return 0
+	}
+	argv, err := command.Parse(answer)
+	if err != nil {
+		fmt.Printf("Refused: the model returned shell syntax, which docker-ai does not run:\n  %s\n", answer)
+		return 1
+	}
+
+	risk := policy.Classify(argv)
+	switch policy.Decide(risk, policy.Prefs{
+		SkipDestructiveConfirm: a.cfg.SkipCleanupWarning,
+		AssumeYes:              a.assumeYes,
+		Interactive:            term.IsTerminal(int(os.Stdin.Fd())),
+	}) {
+	case policy.Refuse:
+		fmt.Printf("Refused (%s command, and there is no terminal to confirm): %s\n", risk.Risk, answer)
+		for _, r := range risk.Reasons {
+			fmt.Println("  -", r)
+		}
+		if risk.Risk == policy.Destructive {
+			fmt.Println("Use --yes to allow destructive commands in scripts.")
+		}
+		return 1
+	case policy.Ask:
+		if !a.confirm(answer, risk) {
+			fmt.Println("Execution cancelled.")
+			return 1
 		}
 	}
 
-	if f, err := os.Create(historyFile); err != nil {
-		fmt.Printf("Failed to save history: %v\n", err)
-	} else {
-		line.WriteHistory(f)
-		f.Close()
+	fmt.Printf("➜ executing: %s\n", answer)
+	var stderrBuf bytes.Buffer
+	err = command.Run(ctx, argv, os.Stdin, os.Stdout, io.MultiWriter(os.Stderr, &stderrBuf))
+	if err != nil {
+		printHints(answer, stderrBuf.String())
+		fmt.Printf("\nCommand finished with error: %v\n", err)
+		return 1
 	}
+	if len(argv) > 1 && argv[1] == "run" {
+		a.rememberLastContainer(ctx)
+	}
+	return 0
+}
 
-	if err := config.SaveConfig(*appConfig); err != nil {
-		fmt.Println("Failed to save configuration:", err)
-	} else {
-		fmt.Println("Cleanup confirmation has been reset. You will be prompted before cleanup commands are run.")
+func (a *App) confirm(cmd string, risk policy.Assessment) bool {
+	fmt.Printf("WARNING: this is a %s command:\n  %s\n", risk.Risk, cmd)
+	for _, r := range risk.Reasons {
+		fmt.Println("  -", r)
+	}
+	in := bufio.NewReader(os.Stdin)
+	if risk.Risk == policy.Dangerous {
+		fmt.Print("Type 'yes' to run it: ")
+		ans, _ := in.ReadString('\n')
+		return strings.TrimSpace(ans) == "yes"
+	}
+	fmt.Print("Run it? [y]es, [n]o, [d]on't ask again this session for destructive commands: ")
+	ans, _ := in.ReadString('\n')
+	switch strings.ToLower(strings.TrimSpace(ans)) {
+	case "y", "yes":
+		return true
+	case "d", "dont", "don't ask again":
+		a.cfg.SkipCleanupWarning = true
+		a.save()
+		return true
+	}
+	return false
+}
+
+func (a *App) buildPrompt(ctx context.Context, input string) string {
+	if strings.Contains(input, "that container") && a.cfg.LastContainerName != "" {
+		input = strings.ReplaceAll(input, "that container", a.cfg.LastContainerName)
+	}
+	prompt := input
+	out, err := exec.CommandContext(ctx, "docker", "ps", "-a", "--format", "{{.Names}} ({{.Status}})").Output()
+	if err == nil && len(bytes.TrimSpace(out)) > 0 {
+		list := strings.ReplaceAll(strings.TrimSpace(string(out)), "\n", ", ")
+		prompt = fmt.Sprintf("The user wants to perform a Docker command. Here is a list of all containers (running and stopped): %s.\n\nUser's request: %s", list, input)
+	}
+	if !strings.Contains(input, "model") {
+		prompt += "\n\nNote: The 'docker model' command is not available on this system."
+	}
+	return prompt
+}
+
+func (a *App) rememberLastContainer(ctx context.Context) {
+	id, err := exec.CommandContext(ctx, "docker", "ps", "-l", "-q").Output()
+	if err != nil || len(bytes.TrimSpace(id)) == 0 {
+		return
+	}
+	name, err := exec.CommandContext(ctx, "docker", "inspect", "--format", "{{.Name}}", strings.TrimSpace(string(id))).Output()
+	if err == nil {
+		a.cfg.LastContainerName = strings.TrimPrefix(strings.TrimSpace(string(name)), "/")
+		a.save()
+		fmt.Printf("\nContainer '%s' started.\n", a.cfg.LastContainerName)
+	}
+	if out, err := exec.CommandContext(ctx, "docker", "ps", "--format", "table {{.Names}}\t{{.Status}}\t{{.Ports}}").Output(); err == nil {
+		fmt.Println("\nCurrently running containers:")
+		fmt.Print(string(out))
 	}
 }
 
-func runSingleCommand(appConfig *config.Config, input, llmProvider, model string) {
-	if input == "reset confirm" {
-		appConfig.SkipCleanupWarning = false
-		if err := config.SaveConfig(*appConfig); err != nil {
-			fmt.Println("Failed to save configuration:", err)
-		} else {
-			fmt.Println("Cleanup confirmation has been reset. You will be prompted before cleanup commands are run.")
-		}
-		return
+func printHints(cmd, stderr string) {
+	if strings.Contains(cmd, "docker model") && strings.Contains(stderr, "is not a docker command") {
+		fmt.Println("\nError: The 'docker model' command is not available.")
+		fmt.Println("Install the Docker Model Runner plugin, for example: sudo apt-get update && sudo apt-get install docker-model-plugin")
 	}
-
-	// Replace 'that container' with lastContainerName if present
-	userInput := input
-	if strings.Contains(input, "that container") && appConfig.LastContainerName != "" {
-		userInput = strings.ReplaceAll(input, "that container", appConfig.LastContainerName)
+	if strings.Contains(stderr, "New version") && strings.Contains(stderr, "available") {
+		fmt.Println("\nHint: A new version of Docker Scout is available.")
+		fmt.Println("To update it, run: curl -sSfL https://raw.githubusercontent.com/docker/scout-cli/main/install.sh | sh -s --")
 	}
-
-	// Get running containers to provide context to the LLM
-	var fullPrompt string
-	psCmd := exec.Command("sh", "-c", "docker ps -a --format '{{.Names}} ({{.Status}})'")
-	psOutput, err := psCmd.CombinedOutput()
-	if err == nil && len(psOutput) > 0 {
-		containerList := strings.TrimSpace(string(psOutput))
-		containerList = strings.ReplaceAll(containerList, "\n", ", ")
-		fullPrompt = fmt.Sprintf("The user wants to perform a Docker command. Here is a list of all containers (running and stopped): %s.\n\nUser's request: %s", containerList, userInput)
-	} else {
-		fullPrompt = userInput
-	}
-
-	if !strings.Contains(userInput, "model") {
-		fullPrompt += "\n\nNote: The 'docker model' command is not available on this system."
-	}
-
-	response, err := llm.QueryLLM(fullPrompt, llmProvider, model)
-	if err != nil {
-		fmt.Printf("Error: %v\n", err)
-		return
-	}
-
-	if !strings.HasPrefix(response, "docker ") {
-		fmt.Println(response)
-		return
-	}
-
-	// Cleanup command confirmation
-	if isCleanupCommand(response) && !appConfig.SkipCleanupWarning {
-		fmt.Printf("WARNING: The generated command is a cleanup command:\n%s\n\n", response)
-
-		// For single-command mode, we need a way to confirm.
-		// We'll use a simple prompt here, but this could be improved.
-		// A liner isn't running, so we use fmt.
-		fmt.Print("Are you sure you want to execute? [y]es, [n]o, [d]on't ask again: ")
-		reader := bufio.NewReader(os.Stdin)
-		answer, _ := reader.ReadString('\n')
-
-		answer = strings.ToLower(strings.TrimSpace(answer))
-
-		switch answer {
-		case "y", "yes":
-			// continue to execution
-		case "d", "dont", "don't ask again":
-			appConfig.SkipCleanupWarning = true
-			if err := config.SaveConfig(*appConfig); err != nil {
-				fmt.Println("Failed to save configuration:", err)
-			}
-			// continue to execution
-		default:
-			fmt.Println("Execution cancelled.")
-			return
-		}
-	}
-
-	fmt.Printf("➜ executing: %s\n", response)
-
-	// Execute the Docker command
-	var stderrBuf bytes.Buffer
-	cmd := exec.Command("sh", "-c", response)
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = io.MultiWriter(os.Stderr, &stderrBuf)
-	err = cmd.Run()
-
-	if err != nil {
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			// The command exited with a non-zero status.
-			// Stderr is already printed. We can analyze it from the buffer.
-			stderrString := stderrBuf.String()
-			if strings.Contains(response, "docker model") {
-				if strings.Contains(stderrString, "is not a docker command") {
-					fmt.Println("\nError: The 'docker model' command is not available.")
-					fmt.Println("Please ensure you have installed the Docker Model Runner plugin.")
-					fmt.Println("You can try installing it with: 'sudo apt-get update && sudo apt-get install docker-model-plugin'")
-				}
-			}
-			// Check for docker scout update message
-			if strings.Contains(stderrString, "New version") && strings.Contains(stderrString, "available") {
-				fmt.Println("\nHint: A new version of Docker Scout is available.")
-				fmt.Println("To update it, you can run the following command in your terminal:")
-				fmt.Println("curl -sSfL https://raw.githubusercontent.com/docker/scout-cli/main/install.sh | sh -s --")
-			}
-			fmt.Printf("\nCommand finished with error: %s\n", exitErr)
-		} else {
-			fmt.Printf("Error executing command: %v\n", err)
-		}
-		return
-	}
-
-	// If the command was a 'docker run', get and store the container name
-	if strings.HasPrefix(response, "docker run") {
-		// With streaming, we can't just get the container ID from the output of this command.
-		// We will need a new way to get the container name.
-		// A simple approach is to list recent containers and assume the latest one is it.
-		getLatestContainerCmd := `docker ps -l -q`
-		getLatestCmd := exec.Command("sh", "-c", getLatestContainerCmd)
-		latestID, latestErr := getLatestCmd.Output()
-		if latestErr == nil && len(latestID) > 0 {
-			containerID := strings.TrimSpace(string(latestID))
-			inspectCmd := exec.Command("sh", "-c", fmt.Sprintf("docker inspect --format '{{.Name}}' %s | sed 's/^\\///'", containerID))
-			inspectOut, inspectErr := inspectCmd.CombinedOutput()
-			if inspectErr == nil {
-				appConfig.LastContainerName = strings.TrimSpace(string(inspectOut))
-				fmt.Printf("\nContainer '%s' started.\n", appConfig.LastContainerName)
-			}
-		}
-
-		statusCmd := exec.Command("sh", "-c", "docker ps --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'")
-		statusOut, statusErr := statusCmd.CombinedOutput()
-		if statusErr == nil {
-			fmt.Println("\nCurrently running containers:")
-			fmt.Print(string(statusOut))
-		}
-	}
-} 
+}
