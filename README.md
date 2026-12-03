@@ -30,7 +30,9 @@ Watch a quick demonstration of `docker-ai` in action.
 
 -   **Interactive Shell**: An intuitive shell for running Docker commands.
 -   **AI-Powered Commands**: Generate Docker commands from natural language.
--   **Learning Mode**: Learn Docker concepts without leaving your terminal.
+-   **Learning Mode**: Learn Docker concepts offline, with built-in lessons and a local Ollama tutor.
+-   **Local or Cloud Models**: Ollama (no key needed), Groq, OpenAI, Gemini, or any OpenAI-compatible server.
+-   **Safe by Design**: Model output never reaches a shell. Destructive and dangerous commands need your confirmation.
 -   **Context-Aware**: The AI knows about your running containers.
 -   **Command History**: Easily access your previously used commands.
 
@@ -69,64 +71,63 @@ brew install docker-ai
 
 ## Usage
 
-1.  **Set your API Key**:
-
-    `docker-ai` supports Groq, Gemini, and OpenAI. Set the appropriate environment variable for your chosen provider.
-
-    For Groq:
-    ```sh
-    export GROQ_API_KEY="your-groq-api-key"
-    ```
-
-    For Gemini:
-    ```sh
-    export GEMINI_API_KEY="your-gemini-api-key"
-    ```
-
-    For OpenAI:
-    ```sh
-    export OPENAI_API_KEY="your-openai-api-key"
-    ```
-
-2.  **Run `docker-ai`**:
-
-    By default, `docker-ai` uses the Groq provider with the `gemma-3n-e4b-it` model.
+1.  **Choose a model.** With no setup, `docker-ai` uses a local [Ollama](https://ollama.com) model:
 
     ```sh
-    # This will use Groq by default
+    ollama pull llama3.2
     docker-ai
     ```
 
-    You can specify a different provider and model with flags. If you only specify the provider, a sensible default model for that provider will be used.
+    Or set a cloud key. `docker-ai` uses the first one it finds (Groq, OpenAI, Gemini):
 
     ```sh
-    # Use Groq with its default model (gpt-4o)
-    docker-ai --llm-provider=groq
-
-    # Use OpenAI with its default model (gpt-4o)
-    docker-ai --llm-provider=openai
-
-    # Use Gemini with a specific model
-    docker-ai --llm-provider=gemini --model=gemini-1.5-pro
+    export GROQ_API_KEY="your-groq-api-key"
+    docker-ai
     ```
+
+    Choose explicitly with `--llm-provider` and `--model`:
+
+    ```sh
+    docker-ai --llm-provider=ollama --model=qwen2.5-coder:7b
+    docker-ai --llm-provider=openai --model=gpt-4o
+    ```
+
+    See [LLM Providers](docs/llm-providers.md) for defaults, `OLLAMA_HOST` and other OpenAI-compatible servers.
+
+2.  **Ask for what you want:**
+
+    ```
+    docker-ai> start nginx on port 8080
+    ➜ executing: docker run -d -p 8080:80 nginx
+    ```
+
+    Or run one request from a script: `docker-ai -c "list all containers"`.
 
 ### Learning Mode
 
-To use the offline learning mode, set the `DOCKER_AI_MODE` environment variable:
-
 ```sh
-export DOCKER_AI_MODE=learn
-docker-ai
+docker-ai --learn
 ```
+
+Built-in lessons answer first. Other questions go to a local tutor model through Ollama. Learning mode never runs commands.
 
 ### Special Commands
 
 -   `exit` or `quit`: Exit the interactive shell.
--   `reset confirm`: Reset the confirmation prompt for cleanup commands.
+-   `reset confirm`: Ask again before destructive commands.
+
+## Security Model
+
+-   The model's answer is parsed into arguments and passed to the `docker` binary directly. No shell is used, so `;`, `|`, `&&`, `$(...)` and redirects are refused.
+-   **Destructive** commands (`rm`, `prune`, `stop`, `compose down`, ...) ask first. "Don't ask again" lasts for one session. Scripts need `--yes`.
+-   **Dangerous** commands (`--privileged`, host root or Docker socket mounts, `--pid=host`, `--cap-add`, another daemon with `-H`) always need you to type `yes`. Nothing skips this.
+-   API keys are never sent over plain `http://` to a non-local host.
+
+See the [CLI Reference](docs/cli-reference.md#safety) for the full rules.
 
 ## Configuration
 
-`docker-ai` will store a configuration file at `~/.docker-ai-config.json` to remember your preferences, such as skipping cleanup warnings.
+`docker-ai` stores `~/.docker-ai-config.json` and `~/.docker-ai-history`, both readable only by you (`0600`).
 
 ## Contributing
 
