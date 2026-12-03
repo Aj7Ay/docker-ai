@@ -1,0 +1,53 @@
+version: 2
+project_name: docker-ai
+
+before:
+  hooks:
+    - go mod tidy
+    - go test ./...
+
+builds:
+  - main: ./cmd/docker-ai
+    env: [CGO_ENABLED=0]
+    goos: [linux, darwin]
+    goarch: [amd64, arm64]
+    flags: [-trimpath]
+    ldflags: ["-s -w -X main.version={{.Version}}"]
+
+archives:
+  - formats: [tar.gz]
+
+nfpms:
+  - package_name: docker-ai
+    maintainer: "Ajay Kumar <postbox.aj99@gmail.com>"
+    description: An AI-powered CLI for Docker.
+    homepage: https://github.com/Aj7Ay/docker-ai
+    license: Apache-2.0
+    formats: [deb, rpm]
+    bindir: /usr/bin
+
+checksum:
+  name_template: checksums.txt
+
+sboms:
+  - artifacts: archive
+
+homebrew_casks:
+  - repository:
+      owner: Aj7Ay
+      name: homebrew-tap
+      token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
+    homepage: https://github.com/Aj7Ay/docker-ai
+    description: An AI-powered CLI for Docker.
+
+changelog:
+  use: github
+  groups:
+    - title: Features
+      regexp: '^.*?feat(\(.+\))??!?:.+$'
+      order: 0
+    - title: Fixes
+      regexp: '^.*?fix(\(.+\))??!?:.+$'
+      order: 1
+    - title: Other
+      order: 999
