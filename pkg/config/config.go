@@ -48,10 +48,11 @@ func SaveConfig(config Config) error {
 		return err
 	}
 
-	f, err := os.Create(configPath)
+	f, err := os.OpenFile(configPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
 	}
+	_ = f.Chmod(0o600) // fix files created by older versions
 	defer f.Close()
 
 	encoder := json.NewEncoder(f)
