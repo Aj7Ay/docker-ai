@@ -1,0 +1,9 @@
+.git
+.github
+docs
+site
+*.md
+*.deb
+dist
+homebrew-tap
+.env
