@@ -97,11 +97,15 @@ func QueryLLM(prompt, provider, model string) (string, error) {
 		return queryGemini(ctx, model, prompt, systemPrompt)
 	case "openai":
 		apiKey = os.Getenv("OPENAI_API_KEY")
-		if apiKey == "" {
+                endpoint =  os.Getenv("OPENAI_API_URL")
+                if endpoint != ""{
+		     endpoint = strings.TrimRight(endpoint, "/") + "/chat/completions"
+		} else if apiKey == "" {
 			return "", errors.New("OPENAI_API_KEY not set")
+                } else {
+			endpoint = "https://api.openai.com/v1/chat/completions"
 		}
-		endpoint = "https://api.openai.com/v1/chat/completions"
-		if model == "gemma-3n-e4b-it" {
+                if model == "gemma-3n-e4b-it" {
 			model = "gpt-4o"
 		}
 	default:
