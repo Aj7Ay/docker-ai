@@ -288,4 +288,4 @@ func runSingleCommand(appConfig *config.Config, input, llmProvider, model string
 			fmt.Print(string(statusOut))
 		}
 	}
-} 
+}

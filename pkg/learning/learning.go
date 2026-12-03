@@ -314,4 +314,4 @@ func HandleQuery(query string) (string, error) {
 	}
 
 	return "I'm sorry, I don't have information on that topic in my local learning database. Please try a different query or switch to AI mode.", nil
-} 
+}

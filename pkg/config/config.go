@@ -57,4 +57,4 @@ func SaveConfig(config Config) error {
 	encoder := json.NewEncoder(f)
 	encoder.SetIndent("", "  ")
 	return encoder.Encode(config)
-} 
+}
